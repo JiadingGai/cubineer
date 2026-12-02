@@ -37,7 +37,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
 use codex_protocol::protocol::TokenUsage as CoreTokenUsage;
 use codex_protocol::protocol::TokenUsageInfo as CoreTokenUsageInfo;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
@@ -73,7 +72,9 @@ pub struct ControllerChildStartupParams {
     pub model_provider: String,
     pub cwd: String,
     pub developer_instructions: String,
-    pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
+    #[schemars(with = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    #[ts(as = "Vec<codex_utils_absolute_path::AbsolutePathBuf>")]
+    pub runtime_workspace_roots: Vec<LegacyAppPathString>,
     pub sandbox: SandboxMode,
     pub config: HashMap<String, JsonValue>,
     pub dynamic_tools: Vec<DynamicToolSpec>,
@@ -86,13 +87,7 @@ impl From<ControllerChildStartupParams> for ThreadStartParams {
             model_provider: Some(value.model_provider),
             cwd: Some(value.cwd),
             developer_instructions: Some(value.developer_instructions),
-            runtime_workspace_roots: Some(
-                value
-                    .runtime_workspace_roots
-                    .into_iter()
-                    .map(LegacyAppPathString::from)
-                    .collect(),
-            ),
+            runtime_workspace_roots: Some(value.runtime_workspace_roots),
             sandbox: Some(value.sandbox),
             config: Some(value.config),
             dynamic_tools: Some(value.dynamic_tools),

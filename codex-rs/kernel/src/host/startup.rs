@@ -50,6 +50,7 @@ impl Host {
         .await?;
         let state = codex_core::init_state_db(&config).await;
         let client = InProcessAppServerClient::start(InProcessClientStartArgs {
+            required_human_approval: false,
             arg0_paths: paths,
             config: Arc::new(config),
             cli_overrides: overrides,

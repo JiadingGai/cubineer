@@ -1,3 +1,4 @@
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use codex_core::context::ContextualUserFragment;
@@ -119,7 +120,10 @@ impl Snapshot {
         MemoryContextFragment::ReadInstructions(format!(
             "Run-scoped search memory ({run_id}, version {}). Entries marked evaluator_fact are measurements; all others are unverified inferences.\n{}",
             self.version, serde_json::to_string(&self.entries).unwrap_or_default(),
-        )).body()
+        ))
+        .body()
+        .into_text()
+        .expect("memory instructions are text")
     }
 }
 
@@ -142,7 +146,9 @@ pub(crate) fn extraction_input(
                 &text,
             )?,
         )
-        .body(),
+        .body()
+        .into_text()
+        .context("memory extraction evidence must be text")?,
     )
 }
 

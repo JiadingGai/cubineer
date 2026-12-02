@@ -21,6 +21,7 @@ codex-kernel-search = { workspace = true }
 codex-protocol = { workspace = true }
 codex-state = { workspace = true }
 codex-utils-cli = { workspace = true }
+codex-utils-output-truncation = { workspace = true }
 codex-utils-template = { workspace = true }
 regex = { workspace = true }
 csv = { workspace = true }

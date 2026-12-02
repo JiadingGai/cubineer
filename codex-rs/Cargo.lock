@@ -4125,6 +4125,7 @@ dependencies = [
  "codex-protocol",
  "codex-state",
  "codex-utils-cli",
+ "codex-utils-output-truncation",
  "codex-utils-template",
  "csv",
  "pretty_assertions",

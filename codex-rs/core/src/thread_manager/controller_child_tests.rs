@@ -18,7 +18,9 @@ async fn controller_children_share_budget_but_not_history_or_execution_capacity(
     config.cwd = config.codex_home.abs();
     config.agent_max_threads = Some(1);
     config.rollout_budget = Some(RolloutBudgetConfig {
-        limit_tokens: 100,
+        enforce_limit: true,
+        limit_budget: 100.0,
+        reminder_at_context_start: false,
         reminder_at_remaining_tokens: vec![75],
         sampling_token_weight: 1.0,
         prefill_token_weight: 1.0,
@@ -56,7 +58,10 @@ async fn controller_children_share_budget_but_not_history_or_execution_capacity(
         )
         .await?;
     assert_eq!(child.thread_id, reserved_thread_id);
-    assert_eq!(child.thread.session.dynamic_tools().await, tools);
+    assert_eq!(
+        child.thread.session.dynamic_tools().await.as_ref(),
+        tools.as_slice()
+    );
     let snapshot = child.thread.config_snapshot().await;
     assert_eq!(snapshot.parent_thread_id, Some(parent.thread_id));
     assert_eq!(snapshot.forked_from_thread_id, None);
@@ -88,10 +93,13 @@ async fn controller_children_share_budget_but_not_history_or_execution_capacity(
         .session
         .services
         .agent_control
-        .record_usage(TokenUsage {
-            output_tokens: 25,
-            ..Default::default()
-        })
+        .record_usage(
+            Some(TokenUsage {
+                output_tokens: 25,
+                ..Default::default()
+            }),
+            /*hook_units*/ 0.0,
+        )
         .await?;
     let reminder = parent
         .thread
@@ -101,7 +109,7 @@ async fn controller_children_share_budget_but_not_history_or_execution_capacity(
         .pending_budget_reminder(parent.thread_id, "window")
         .await
         .expect("shared budget");
-    assert_eq!(reminder.remaining_tokens, 75);
+    assert_eq!(reminder.remaining_units, 75.0);
     manager
         .close_controller_child(parent.thread_id, child.thread_id)
         .await?;

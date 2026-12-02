@@ -15,17 +15,17 @@ use codex_app_server_client::InProcessServerEvent;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::TurnStatus;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
-use codex_core::context::ContextualUserFragment;
-use codex_core::context::KernelContextFragment;
 use codex_feedback::CodexFeedback;
 use codex_protocol::protocol::SessionSource;
+use codex_utils_output_truncation::TruncationPolicy;
+use codex_utils_output_truncation::truncate_text;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -37,6 +37,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+fn bounded_evidence(text: &str, file: &str) -> String {
+    let excerpt = truncate_text(text, TruncationPolicy::Bytes(8_000));
+    let file = truncate_text(file, TruncationPolicy::Bytes(256));
+    format!(
+        "Complete controller-provided content: {file}. Read it when this excerpt is truncated.\n{excerpt}"
+    )
+}
 
 pub(crate) async fn rpc(
     client: &InProcessAppServerClient,
@@ -108,8 +116,8 @@ impl Host {
             tokio::fs::create_dir_all(&spec.cwd).await?;
             tokio::fs::write(spec.cwd.join("domain-instructions.md"), &spec.instructions).await?;
             tokio::fs::write(spec.cwd.join("task-context.txt"), &spec.input).await?;
-            let instructions = KernelContextFragment { text: spec.instructions.clone(), file: "domain-instructions.md".into() }.body();
-            let input = KernelContextFragment { text: spec.input.clone(), file: "task-context.txt".into() }.body();
+            let instructions = bounded_evidence(&spec.instructions, "domain-instructions.md");
+            let input = bounded_evidence(&spec.input, "task-context.txt");
             let child = rpc(&self.client, "thread/startChild", json!({
                 "parentThreadId": self.root,
                 "startup": {"model": spec.model, "modelProvider": self.provider,
@@ -175,7 +183,7 @@ impl Host {
                         let evidence_file = format!("tool-{}.json", params.tool);
                         let text = serde_json::to_string(&value)?;
                         tokio::fs::write(spec.cwd.join(&evidence_file), &text).await?;
-                        let text = KernelContextFragment { text, file: evidence_file }.body();
+                        let text = bounded_evidence(&text, &evidence_file);
                         self.client.resolve_server_request(request_id, json!({
                             "success": true, "contentItems": [{"type": "inputText", "text": text}],
                         })).await?;
@@ -190,7 +198,7 @@ impl Host {
                     ServerNotification::ItemCompleted(item) => {
                         if let Some(index) = active.get(&item.thread_id) {
                             results[*index].events.push(serde_json::to_value(&item.item)?);
-                            if let ThreadItem::AgentMessage { text, phase, .. } = item.item
+                            if let ThreadItemPayload::AgentMessage { text, phase, .. } = item.item.payload
                                 && phase != Some(codex_protocol::models::MessagePhase::Commentary)
                                 && let Ok(value) = serde_json::from_str(&text)
                             {
@@ -251,4 +259,18 @@ impl Host {
 pub(crate) fn tool(name: &str, description: &str) -> Value {
     json!({"type": "function", "name": name, "description": description,
         "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_evidence;
+
+    #[test]
+    fn caps_both_evidence_and_filename_for_multibyte_input() {
+        let text = "\u{754c}".repeat(20_000);
+        let file = "f".repeat(30_000);
+        let rendered = bounded_evidence(&text, &file);
+        assert!(rendered.len() < 8_600);
+        assert!(rendered.contains("Read it when this excerpt is truncated"));
+    }
 }
