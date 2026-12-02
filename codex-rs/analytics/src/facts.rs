@@ -246,6 +246,7 @@ pub struct TurnTokenUsageFact {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TurnProfile {
+    pub critical_path: crate::TurnCriticalPath,
     pub before_first_sampling_ms: u64,
     pub sampling_ms: u64,
     pub compaction_ms: u64,
@@ -620,12 +621,17 @@ pub(crate) enum CustomAnalyticsFact {
     Compaction(Box<CodexCompactionEvent>),
     Goal(Box<CodexGoalEvent>),
     ThreadHintStatus(Box<crate::thread_hint::ThreadHintStatusEvent>),
+    McpRuntimeRefresh(Box<crate::mcp_runtime_refresh::McpRuntimeRefreshEvent>),
     GuardianReview(Box<GuardianReviewEventParams>),
     GuardianV2(Box<GuardianV2Event>),
     TurnResolvedConfig(Box<TurnResolvedConfigFact>),
     TurnTokenUsage(Box<TurnTokenUsageFact>),
     TurnProfile(Box<TurnProfileFact>),
     TurnCodexError(Box<TurnCodexErrorFact>),
+    AcceptedUserInput {
+        turn_id: String,
+        used_dictation: Option<bool>,
+    },
     ImagePreparation(Box<ImagePreparationFact>),
     SkillInvoked(SkillInvokedInput),
     AppMentioned(AppMentionedInput),

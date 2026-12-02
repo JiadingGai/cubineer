@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use anyhow::anyhow;
+use codex_core::PromptCacheKey;
+use codex_core::StartThreadOptions;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::protocol::TurnEnvironmentSelection;
@@ -9,10 +11,12 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
+use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -22,6 +26,62 @@ const ROOT_PROMPT: &str = "delegate the cache audit";
 const CHILD_TASK: &str = "inspect the repository";
 const SPAWN_CALL_ID: &str = "spawn-worker";
 const COLLABORATION_NAMESPACE: &str = "collaboration";
+
+async fn start_with_prompt_cache_key(test: &mut TestCodex, policy: PromptCacheKey) -> Result<()> {
+    let thread = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            prompt_cache_key: policy,
+            ..test.start_thread_options().await
+        })
+        .await?;
+    test.codex = thread.thread;
+    test.session_configured = thread.session_configured;
+    Ok(())
+}
+
+fn expected_prompt_cache_key(policy: &PromptCacheKey, session_id: &str) -> Option<Value> {
+    match policy {
+        PromptCacheKey::SessionDerived => Some(json!(session_id)),
+        PromptCacheKey::Custom(key) => Some(json!(key)),
+        PromptCacheKey::Omit => None,
+    }
+}
+
+#[test_case::test_case(PromptCacheKey::SessionDerived; "session_derived")]
+#[test_case::test_case(PromptCacheKey::Custom("shared-prefix".to_string()); "custom")]
+#[test_case::test_case(PromptCacheKey::Omit; "omitted")]
+#[tokio::test]
+async fn prompt_cache_key_policy_applies_across_turns(policy: PromptCacheKey) -> Result<()> {
+    let server = start_mock_server().await;
+    let mut test = test_codex()
+        .with_auth(CodexAuth::from_api_key("dummy"))
+        .build_with_auto_env(&server)
+        .await?;
+    start_with_prompt_cache_key(&mut test, policy.clone()).await?;
+    let session_id = test.session_configured.session_id.to_string();
+    let expected_key = expected_prompt_cache_key(&policy, &session_id);
+
+    for turn in ["first", "second"] {
+        let response = mount_sse_once(&server, sse(vec![ev_completed(turn)])).await;
+        test.submit_text_turn(turn).await?;
+        let request = response.single_request();
+        let body = request.body_json();
+        assert_eq!(
+            (
+                body.get("prompt_cache_key"),
+                request.header("session-id"),
+                request.header("thread-id"),
+            ),
+            (
+                expected_key.as_ref(),
+                Some(session_id.clone()),
+                Some(test.session_configured.thread_id.to_string()),
+            ),
+        );
+    }
+    Ok(())
+}
 
 fn body_contains(request: &wiremock::Request, text: &str) -> bool {
     serde_json::from_slice::<Value>(&request.body).is_ok_and(|body| body.to_string().contains(text))
@@ -45,33 +105,44 @@ fn prefix_cache_reuse(previous: &Value, current: &Value) -> f64 {
     if key.is_null() || key != &previous["prompt_cache_key"] {
         return 0.0;
     }
-    let text = |body: &Value| {
-        format!("{}{}{}", body["instructions"], body["tools"], body["input"])
-    };
+    let text = |body: &Value| format!("{}{}{}", body["instructions"], body["tools"], body["input"]);
     let (before, after) = (text(previous), text(current));
-    let shared = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    let shared = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
     shared as f64 / before.len() as f64
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeated_prompt_always_gets_near_optimal_prefix_cache_reuse() -> Result<()> {
+async fn repeated_prompt_reuses_prefix_with_session_derived_cache_key() -> Result<()> {
     let server = start_mock_server().await;
     let reply = |id: &str| sse(vec![ev_response_created(id), ev_completed(id)]);
     let mock = mount_sse_sequence(&server, vec![reply("r1"), reply("r2")]).await;
-    let test = test_codex().build(&server).await?;
+    let mut test = test_codex()
+        .with_auth(CodexAuth::from_api_key("dummy"))
+        .build_with_auto_env(&server)
+        .await?;
+    start_with_prompt_cache_key(&mut test, PromptCacheKey::SessionDerived).await?;
     for _ in 0..2 {
         test.submit_text_turn(ROOT_PROMPT).await?;
     }
     let bodies: Vec<Value> = mock.requests().iter().map(|r| r.body_json()).collect();
-    let always_on = bodies.iter().all(|body| body["prompt_cache_key"].is_string());
-    assert!(always_on, "every request must carry a prompt_cache_key");
+    assert_eq!(bodies.len(), 2);
+    let expected_cache_key = json!(test.session_configured.session_id.to_string());
+    for body in &bodies {
+        assert_eq!(body["prompt_cache_key"], expected_cache_key);
+    }
     let reuse = prefix_cache_reuse(&bodies[0], &bodies[1]);
     assert!(reuse >= 0.9, "prefix cache reuse: {reuse}");
     Ok(())
 }
 
+#[test_case::test_case(PromptCacheKey::SessionDerived; "session_derived")]
+#[test_case::test_case(PromptCacheKey::Omit; "omitted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_key_subagent_uses_session_id_as_prompt_cache_key() -> Result<()> {
+async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKey) -> Result<()> {
     let server = start_mock_server().await;
     let spawn_args = serde_json::to_string(&json!({
         "message": CHILD_TASK,
@@ -131,8 +202,10 @@ async fn api_key_subagent_uses_session_id_as_prompt_cache_key() -> Result<()> {
                 .enable(Feature::MultiAgentV2)
                 .expect("test config should allow feature update");
         });
-    let test = builder.build(&server).await?;
+    let mut test = builder.build(&server).await?;
+    start_with_prompt_cache_key(&mut test, policy.clone()).await?;
     let expected_session_id = test.session_configured.session_id.to_string();
+    let expected_cache_key = expected_prompt_cache_key(&policy, &expected_session_id);
     test.submit_turn(ROOT_PROMPT).await?;
 
     let root_request = root_request
@@ -158,19 +231,24 @@ async fn api_key_subagent_uses_session_id_as_prompt_cache_key() -> Result<()> {
     let child_thread_id = child_request.header("thread-id").expect("child thread ID");
 
     assert_eq!(
+        (
+            root_request.body_json().get("prompt_cache_key").cloned(),
+            child_request.body_json().get("prompt_cache_key").cloned(),
+        ),
+        (expected_cache_key.clone(), expected_cache_key),
+    );
+    assert_eq!(
         json!({
             "differentThreadIds": root_thread_id != child_thread_id,
             "root": {
                 "sessionId": root_request.header("session-id"),
                 "threadId": &root_thread_id,
                 "clientRequestId": root_request.header("x-client-request-id"),
-                "promptCacheKey": root_request.body_json()["prompt_cache_key"].clone(),
             },
             "child": {
                 "sessionId": child_request.header("session-id"),
                 "threadId": &child_thread_id,
                 "clientRequestId": child_request.header("x-client-request-id"),
-                "promptCacheKey": child_request.body_json()["prompt_cache_key"].clone(),
             },
         }),
         json!({
@@ -179,13 +257,11 @@ async fn api_key_subagent_uses_session_id_as_prompt_cache_key() -> Result<()> {
                 "sessionId": &expected_session_id,
                 "threadId": &root_thread_id,
                 "clientRequestId": &root_thread_id,
-                "promptCacheKey": &expected_session_id,
             },
             "child": {
                 "sessionId": &expected_session_id,
                 "threadId": &child_thread_id,
                 "clientRequestId": &child_thread_id,
-                "promptCacheKey": &expected_session_id,
             },
         })
     );
@@ -196,8 +272,6 @@ async fn api_key_subagent_uses_session_id_as_prompt_cache_key() -> Result<()> {
 #[tokio::test]
 async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Result<()> {
     use codex_core::ForkSnapshot;
-    use codex_core::StartThreadOptions;
-    use core_test_support::responses::mount_sse_sequence;
 
     let server = start_mock_server().await;
     let requests = mount_sse_sequence(

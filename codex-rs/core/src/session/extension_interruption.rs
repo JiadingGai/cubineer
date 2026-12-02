@@ -3,6 +3,7 @@
 
 use super::session::Session;
 use crate::codex_thread::CodexThread;
+use crate::state::ActiveTurn;
 use codex_extension_api::ThreadIdleCause;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -13,6 +14,8 @@ use codex_protocol::protocol::TurnAbortReason;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 #[cfg(test)]
 #[path = "extension_interruption_tests.rs"]
@@ -65,7 +68,7 @@ impl Session {
     ) {
         let active_turn = {
             let mut active = self.active_turn.lock().await;
-            let Some(turn) = active.as_ref().filter(|turn| {
+            let Some(turn) = active.as_mut().filter(|turn| {
                 turn.task
                     .as_ref()
                     .is_some_and(|task| task.turn_context.sub_id == turn_id)
@@ -81,7 +84,17 @@ impl Session {
                 return;
             }
             self.mark_interrupted();
-            active.take()
+            // Keep the slot occupied so injected mail can wake only after TurnAborted.
+            turn.finishing = Some(CancellationToken::new());
+            let finishing_turn = ActiveTurn {
+                turn_id: turn.turn_id.clone(),
+                admitted: turn.admitted,
+                task: None,
+                sampling_interrupt: None,
+                turn_state: Arc::clone(&turn.turn_state),
+                finishing: turn.finishing.clone(),
+            };
+            active.replace(finishing_turn)
         };
         // The caller may be inside the task that cancellation must join.
         let _ = reply.send(active_turn.is_some());
@@ -90,6 +103,7 @@ impl Session {
                 active_turn,
                 TurnAbortReason::Interrupted,
                 /*error*/ None,
+                std::future::ready(()),
             )
             .await;
         }
@@ -108,16 +122,21 @@ impl Session {
         let runtime = self.services.runtime_handle.clone();
         let session = Arc::clone(self);
         let turn_id = turn_id.to_owned();
-        drop(runtime.spawn(async move {
-            if session
-                .abort_turn_if_active(&turn_id, TurnAbortReason::Interrupted, error)
-                .await
-            {
-                // Extension aborts bypass normal task completion; user interrupts do not.
-                session
-                    .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Interrupted)
-                    .await;
-            }
-        }));
+        drop(
+            runtime.spawn(
+                async move {
+                    if session
+                        .abort_turn_if_active(&turn_id, TurnAbortReason::Interrupted, error)
+                        .await
+                    {
+                        // Extension aborts bypass normal task completion; user interrupts do not.
+                        session
+                            .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Interrupted)
+                            .await;
+                    }
+                }
+                .in_current_span(),
+            ),
+        );
     }
 }

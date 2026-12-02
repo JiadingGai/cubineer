@@ -92,6 +92,12 @@ fn interactive_validates_config_before_requiring_terminal() -> Result<()> {
             "unknown configuration field",
         ),
         (
+            &["--strict-config", "-c", "tui.status_line_provider=42"],
+            "config.toml",
+            "",
+            "Invalid `tui.status_line_provider` in session-flags",
+        ),
+        (
             &["--profile", "work"],
             "work.config.toml",
             "model = [",
@@ -147,21 +153,6 @@ url = "ws://127.0.0.1:4512"
         .assert()
         .failure()
         .stderr(contains("stdin is not a terminal"));
-
-    Ok(())
-}
-
-#[test]
-fn strict_config_is_not_supported_for_cloud_command() -> Result<()> {
-    let codex_home = TempDir::new()?;
-
-    let mut cmd = codex_command(codex_home.path())?;
-    cmd.args(["--strict-config", "-c", "foo=bar", "cloud", "list"])
-        .assert()
-        .failure()
-        .stderr(contains(
-            "`--strict-config` is not supported for `codex cloud`",
-        ));
 
     Ok(())
 }
@@ -345,6 +336,87 @@ async fn features_list_honors_cloud_managed_feature_requirements() -> Result<()>
 }
 
 #[test]
+fn cloud_launch_uses_the_interactive_terminal_with_or_without_a_prompt() -> Result<()> {
+    let home = TempDir::new()?;
+    for args in [vec!["--cloud"], vec!["--cloud", "hello"]] {
+        codex_command(home.path())?
+            .env("TERM", "xterm-256color")
+            .args(args)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(contains("stdin is not a terminal"));
+    }
+    Ok(())
+}
+
+#[test]
+fn cloud_launch_rejects_overrides_that_cannot_apply_to_a_resumed_thread() -> Result<()> {
+    let home = TempDir::new()?;
+    let saved = "Cloud resume uses the thread's saved environment and model";
+    let permissions = "--cloud uses server-managed permissions and web search";
+    for (args, error) in [
+        (vec!["--cloud", "--env", "other", "resume", "--last"], saved),
+        (
+            vec!["resume", "--cloud", "--last", "-c", "model=other"],
+            saved,
+        ),
+        (
+            vec!["--approve-for-me", "resume", "--cloud", "--last"],
+            permissions,
+        ),
+        (
+            vec!["--cloud", "resume", "--last", "--approve-for-me"],
+            permissions,
+        ),
+    ] {
+        codex_command(home.path())?
+            .env("TERM", "xterm-256color")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains(error));
+    }
+    Ok(())
+}
+
+#[test]
+fn cloud_resume_rejects_include_non_interactive_before_connecting() -> Result<()> {
+    let home = TempDir::new()?;
+    for extra_args in [&[][..], &["--last"][..]] {
+        let output = codex_command(home.path())?
+            .env("TERM", "xterm-256color")
+            .args(["resume", "--cloud", "--include-non-interactive"])
+            .args(extra_args)
+            .assert()
+            .failure()
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8(output)?;
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(stderr, @"Error: --include-non-interactive is not supported with --cloud");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cloud_launch_rejects_unsupported_execution_settings_before_connecting() -> Result<()> {
+    let home = TempDir::new()?;
+    let output = codex_command(home.path())?
+        .env("TERM", "xterm-256color")
+        .args(["--cloud", "-c", "sandbox_mode=read-only"])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    insta::assert_snapshot!(String::from_utf8(output)?, @"Error: --cloud cannot enforce the local config override sandbox_mode");
+    Ok(())
+}
+
+#[test]
 fn remote_start_rejects_add_dir_before_connecting() -> Result<()> {
     let home = TempDir::new()?;
     let output = codex_command(home.path())?
@@ -400,10 +472,8 @@ fn remote_start_allows_network_access_overrides_before_requiring_terminal() -> R
 }
 
 #[test]
-fn no_daemon_rejects_agents_and_explicit_remote_targets() -> Result<()> {
+fn no_daemon_rejects_queue_and_explicit_remote_targets() -> Result<()> {
     for args in [
-        "--no-daemon agents",
-        "agents --no-daemon",
         "--no-daemon queue --thread example --message hello",
         "--no-daemon --remote ws://localhost:9999 agents",
         "--no-daemon --remote ws://localhost:9999",
@@ -416,9 +486,7 @@ fn no_daemon_rejects_agents_and_explicit_remote_targets() -> Result<()> {
     ] {
         let args = args.split_whitespace().collect::<Vec<_>>();
         let home = TempDir::new()?;
-        let expected = if args.contains(&"agents") {
-            "--no-daemon cannot be used with codex agents."
-        } else if args.contains(&"queue") && !args.contains(&"--remote") {
+        let expected = if args.contains(&"queue") && !args.contains(&"--remote") {
             "--no-daemon cannot be used with codex queue."
         } else {
             "--no-daemon cannot be used with --remote."

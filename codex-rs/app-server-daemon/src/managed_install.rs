@@ -15,42 +15,27 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 /// New daemons own their packages, regardless of how the calling CLI was installed.
-/// Preserve legacy launch state, including logs left after a daemon is stopped;
-/// settings, installer selections, and lock files alone do not prove a prior launch.
+/// Legacy logs identify a stopped standalone daemon only while its selection exists.
 pub(crate) fn package_root(codex_home: &Path) -> PathBuf {
     let dedicated = codex_home.join("packages/app-server-daemon");
-    if !matches!(dedicated.join("current").symlink_metadata(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    let present = |path: PathBuf| !matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    let state = codex_home.join("app-server-daemon");
+    if present(dedicated.join("current"))
+        || present(state.join(crate::DAEMON_PID_FILE_NAME))
+        || present(state.join(crate::DAEMON_UPDATE_PID_FILE_NAME))
     {
         return dedicated;
     }
-    let state = codex_home.join("app-server-daemon");
-    for (package, artifacts) in [
-        (
-            "app-server-daemon",
-            [
-                crate::DAEMON_PID_FILE_NAME,
-                "daemon.stderr.log",
-                crate::DAEMON_UPDATE_PID_FILE_NAME,
-                "daemon-updater.stderr.log",
-            ],
-        ),
-        (
-            "standalone",
-            [
-                crate::LEGACY_PID_FILE_NAME,
-                "app-server.stderr.log",
-                crate::LEGACY_UPDATE_PID_FILE_NAME,
-                "app-server-updater.stderr.log",
-            ],
-        ),
-    ] {
-        if artifacts.iter().any(|name| {
-            !matches!(state.join(name).symlink_metadata(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        }) {
-            return codex_home.join("packages").join(package);
-        }
+    let standalone = codex_home.join("packages/standalone");
+    if present(state.join(crate::LEGACY_PID_FILE_NAME))
+        || present(state.join(crate::LEGACY_UPDATE_PID_FILE_NAME))
+        || (present(standalone.join("current"))
+            && !present(state.join("daemon.stderr.log"))
+            && !present(state.join("daemon-updater.stderr.log"))
+            && (present(state.join("app-server.stderr.log"))
+                || present(state.join("app-server-updater.stderr.log"))))
+    {
+        return standalone;
     }
     dedicated
 }
@@ -183,10 +168,10 @@ pub(crate) async fn managed_codex_version(codex_bin: &Path) -> Result<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExecutableIdentity {
-    digest: [u8; 32],
+    pub(crate) digest: [u8; 32],
     // Distinguish release generations whose executable bytes are identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    path_digest: Option<[u8; 32]>,
+    pub(crate) path_digest: Option<[u8; 32]>,
 }
 
 impl ExecutableIdentity {
@@ -222,7 +207,7 @@ pub(crate) fn executable_identity_from_reader(
     })
 }
 
-fn path_digest(path: &Path) -> [u8; 32] {
+pub(crate) fn path_digest(path: &Path) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     #[cfg(unix)]
     {

@@ -4,6 +4,7 @@ use super::*;
 use crate::app::owned_transcript::tests::attach_thread;
 use crate::app::owned_transcript::tests::buffer_text;
 use crate::app::owned_transcript::tests::user_cell;
+use crate::clipboard_copy::worker::PasteSource;
 use codex_config::types::CopyOnSelect;
 use crossterm::event::MouseButton::Left;
 use crossterm::event::MouseEvent;
@@ -248,7 +249,15 @@ async fn turn_tip_placements_and_completion_barrier() -> Result<()> {
             }
         }
         assert_eq!(saw_barrier, !working);
-        app.render_owned_transcript(&mut tui, size)?;
+        app.chat_widget
+            .set_status_line(Some("gpt-test default · /tmp/project".into()));
+        let frames = tui.frame_requester();
+        let mut painted = Default::default();
+        tui.draw(height, |frame| {
+            let prepared = app.prepare_conversation(frame.area(), Some(size.into()), &frames);
+            painted = app.paint_conversation(frame, &prepared);
+        })?;
+        app.finish_conversation(&mut tui, painted)?;
         let screen = crate::chatwidget::tests::helpers::normalize_completion_timestamps(
             app.transcript_cells.last().unwrap().as_ref(),
             buffer_text(crate::custom_terminal::test_support::last_rendered_buffer(
@@ -306,6 +315,7 @@ async fn turn_tip_placements_and_completion_barrier() -> Result<()> {
                     )?);
                     app.render_owned_transcript(&mut tui, size)?;
                 }
+                assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "/help");
                 let mut selection = app.chat_widget.rendered_selection.borrow_mut();
                 let crate::rendered_selection::RenderedSelection { view, cells, .. } =
                     &mut *selection;
@@ -479,7 +489,7 @@ async fn working_tip_stays_put_through_mouse_selection() -> Result<()> {
         if kind == Down(Left) {
             insta::assert_snapshot!(
                 "working_tip_mouse_down",
-                crate::chatwidget::tests::helpers::normalize_snapshot_paths(screen)
+                crate::chatwidget::tests::helpers::normalize_working_snapshot(screen)
             );
         }
     }
@@ -521,9 +531,10 @@ async fn working_tip_stays_put_through_mouse_selection() -> Result<()> {
         let crate::rendered_selection::RenderedSelection { view, cells, .. } = &mut *selection;
         assert_eq!(view.selected_text(cells), Some("/help".into()));
     }
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "/help");
     insta::assert_snapshot!(
         "working_tip_selected",
-        crate::chatwidget::tests::helpers::normalize_snapshot_paths(buffer_text(
+        crate::chatwidget::tests::helpers::normalize_working_snapshot(buffer_text(
             crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal),
         ))
     );

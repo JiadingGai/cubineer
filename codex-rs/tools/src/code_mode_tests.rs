@@ -58,12 +58,12 @@ fn code_mode_materializes_mcp_output_schemas() {
         super::collect_code_mode_tool_definitions(
             [&ToolSpec::Function(parsed)],
             /*code_mode_input_schema_max_bytes*/ None,
-            /*tool_description_first*/ false,
+            codex_code_mode::ToolCatalogFormat::Legacy,
         ),
         super::collect_code_mode_tool_definitions(
             [&ToolSpec::Function(eager)],
             /*code_mode_input_schema_max_bytes*/ None,
-            /*tool_description_first*/ false,
+            codex_code_mode::ToolCatalogFormat::Legacy,
         ),
     );
 }
@@ -196,6 +196,7 @@ declare const tools: { apply_patch(input: string): Promise<unknown>; };
                 .to_string(),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
+            signature: None,
             input_schema_max_bytes: None,
             output_schema: None,
         })
@@ -233,6 +234,7 @@ declare const tools: { editor__apply_patch(input: string): Promise<unknown>; };
                 .to_string(),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
+            signature: None,
             input_schema_max_bytes: None,
             output_schema: None,
         })

@@ -16,8 +16,6 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::bottom_pane::slash_commands::has_slash_command_prefix;
 use crate::slash_command::SlashCommand;
-use codex_protocol::user_input::ByteRange;
-use codex_protocol::user_input::TextElement;
 
 use super::super::footer::reset_mode_after_activity;
 use super::ActivePopup;
@@ -30,6 +28,12 @@ use super::parent_owned_command_is_allowed;
 pub(super) enum SlashValidation {
     Immediate,
     Deferred,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlashPopupInputMode {
+    Normal,
+    Restricted,
 }
 
 pub(super) enum SubmissionValidation {
@@ -168,9 +172,15 @@ impl<'a> SlashInput<'a> {
         has_slash_command_prefix(name, self.command_flags, self.service_tier_commands)
     }
 
-    pub(super) fn command_popup(&self, filter_text: &str) -> CommandPopup {
+    pub(super) fn command_popup(
+        &self,
+        filter_text: &str,
+        disconnected: bool,
+        usage: &crate::bottom_pane::picker_usage::SelectionHistory,
+    ) -> CommandPopup {
         let mut command_popup = CommandPopup::new(
             CommandPopupFlags {
+                disconnected,
                 collaboration_modes_enabled: self.command_flags.collaboration_modes_enabled,
                 connectors_enabled: self.command_flags.connectors_enabled,
                 plugins_command_enabled: self.command_flags.plugins_command_enabled,
@@ -184,7 +194,8 @@ impl<'a> SlashInput<'a> {
                 side_conversation_active: self.command_flags.side_conversation_active,
             },
             self.service_tier_commands.to_vec(),
-        );
+        )
+        .with_frequencies(usage.frequencies());
         command_popup.on_composer_text_change(filter_text.to_string());
         command_popup
     }
@@ -225,17 +236,20 @@ impl ChatComposer {
     }
 
     pub fn set_daybreak_command_description(&mut self, description: Option<&'static str>) {
-        self.popups.daybreak_command_description = description;
+        self.update_slash_command_catalog(|composer| {
+            composer.popups.daybreak_command_description = description
+        });
     }
 
     pub fn set_worktrees_enabled(&mut self, enabled: bool) {
-        self.worktrees_enabled = enabled;
+        self.update_slash_command_catalog(|composer| composer.worktrees_enabled = enabled);
     }
 
     /// Handle key event when the slash-command popup is visible.
     pub(super) fn handle_key_event_with_slash_popup(
         &mut self,
         key_event: KeyEvent,
+        mode: SlashPopupInputMode,
     ) -> (InputResult, bool) {
         if self.handle_empty_prompt_shortcut(&key_event) {
             return (InputResult::None, true);
@@ -326,7 +340,7 @@ impl ChatComposer {
                 if has_visible_items && !has_selectable_item {
                     return (InputResult::None, true);
                 }
-                if self.is_task_running {
+                if self.is_task_running && mode == SlashPopupInputMode::Normal {
                     return self.handle_submission(/*should_queue*/ true);
                 }
                 (InputResult::None, true)
@@ -376,7 +390,10 @@ impl ChatComposer {
                 ..
             } => {
                 if let Some(sel) = popup.selected_item() {
-                    if self.blocks_direct_input {
+                    if self.guard_pending_image() {
+                        return (InputResult::None, true);
+                    }
+                    if self.blocks_direct_input && mode == SlashPopupInputMode::Normal {
                         let command_is_allowed = match &sel {
                             CommandItem::Builtin(cmd) => {
                                 parse_slash_name(self.draft.textarea.text()).is_some_and(
@@ -414,7 +431,10 @@ impl ChatComposer {
                         true,
                     );
                 }
-                // Fallback to default newline handling if no command selected.
+                // A selection lost on disconnect must not submit the raw draft after reconnect.
+                if popup.blocks_submit_fallback() {
+                    return (InputResult::None, true);
+                }
                 self.handle_key_event_without_popup(key_event)
             }
             input => self.handle_input_basic(input),
@@ -536,41 +556,15 @@ pub(super) fn selected_command_completion(
     command: &CommandItem,
 ) -> Option<String> {
     let selected_command_text = format!("/{}", command.command());
-    (!first_line.trim_start().starts_with(&selected_command_text))
+    let exact_with_arguments = first_line == selected_command_text
+        && matches!(command, CommandItem::Builtin(cmd) if !super::slash_argument::choices(*cmd).is_empty());
+    (exact_with_arguments || !first_line.trim_start().starts_with(&selected_command_text))
         .then(|| format!("{selected_command_text} "))
 }
 
 pub(super) fn prepared_args(prepared_text: &str) -> Option<(&str, usize)> {
     let (_, prepared_rest, prepared_rest_offset) = parse_slash_name(prepared_text)?;
     Some((prepared_rest, prepared_rest_offset))
-}
-
-/// Translate full-text element ranges into command-argument ranges.
-///
-/// `rest_offset` is the byte offset where `rest` begins in the full text.
-pub(super) fn args_elements(
-    rest: &str,
-    rest_offset: usize,
-    text_elements: &[TextElement],
-) -> Vec<TextElement> {
-    if rest.is_empty() || text_elements.is_empty() {
-        return Vec::new();
-    }
-    text_elements
-        .iter()
-        .filter_map(|elem| {
-            if elem.byte_range.end <= rest_offset {
-                return None;
-            }
-            let start = elem.byte_range.start.saturating_sub(rest_offset);
-            let mut end = elem.byte_range.end.saturating_sub(rest_offset);
-            if start >= rest.len() {
-                return None;
-            }
-            end = end.min(rest.len());
-            (start < end).then_some(elem.map_range(|_| ByteRange { start, end }))
-        })
-        .collect()
 }
 
 pub(super) fn command_popup_filter_text(first_line: &str, cursor: usize) -> Option<String> {
@@ -580,7 +574,7 @@ pub(super) fn command_popup_filter_text(first_line: &str, cursor: usize) -> Opti
 
 /// If the cursor is currently within a slash command on the first line,
 /// extract the command fragment before the cursor and the rest of the line after it.
-fn command_under_cursor(first_line: &str, cursor: usize) -> Option<(&str, &str)> {
+pub(super) fn command_under_cursor(first_line: &str, cursor: usize) -> Option<(&str, &str)> {
     if !first_line.starts_with('/') {
         return None;
     }
@@ -650,7 +644,7 @@ mod tests {
     fn unavailable_side_conversation_command_still_opens_popup() {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
@@ -666,7 +660,7 @@ mod tests {
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/agents ");
+        assert_eq!(composer.draft.textarea.text(), "/archive ");
     }
 
     #[test]
@@ -674,12 +668,12 @@ mod tests {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
         composer.set_task_running(/*running*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/arch");
+        assert_eq!(composer.draft.textarea.text(), "/comp");
     }
 
     #[test]
@@ -751,13 +745,13 @@ mod tests {
     #[test]
     fn slash_completion_does_not_preserve_existing_draft_tail_for_other_commands() {
         let mut composer = composer_with_draft_tail(
-            "/mo",
+            "/sta",
             "preserve this draft only for opted-in slash commands",
         );
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/model ");
-        assert_eq!(composer.draft.textarea.cursor(), "/model ".len());
+        assert_eq!(composer.draft.textarea.text(), "/status ");
+        assert_eq!(composer.draft.textarea.cursor(), "/status ".len());
     }
 
     #[test]

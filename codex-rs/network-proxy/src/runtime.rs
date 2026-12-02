@@ -1,8 +1,12 @@
+use crate::aws_sigv4::AwsSigV4Signer;
+use crate::aws_sigv4::mask_local_aws_env;
+use crate::aws_sigv4::mask_local_aws_text;
 use crate::config::NetworkDomainPermission;
 use crate::config::NetworkMode;
 use crate::config::NetworkProxyConfig;
 use crate::config::ValidatedUnixSocketPath;
 use crate::credential_broker::CredentialBroker;
+use crate::credential_broker::env_value;
 use crate::domain_matcher::DomainPatternSet;
 use crate::mitm::MitmState;
 use crate::mitm_hook::HookEvaluation;
@@ -10,7 +14,6 @@ use crate::mitm_hook::MitmHooksByHost;
 use crate::mitm_hook::evaluate_mitm_hooks;
 use crate::network_policy::NetworkPolicyAuditObserver;
 use crate::policy::Host;
-use crate::policy::is_loopback_host;
 use crate::policy::is_non_public_ip;
 use crate::policy::normalize_host;
 use crate::policy::unscoped_ip_literal;
@@ -87,7 +90,7 @@ impl std::fmt::Display for HostBlockReason {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostAuthorization {
     RequireAllowlist,
     Approved,
@@ -180,11 +183,42 @@ pub struct ConfigState {
     pub(crate) brokerage_created_default_allowlist: bool,
     pub allow_set: DomainPatternSet,
     pub deny_set: DomainPatternSet,
+    pub review_set: DomainPatternSet,
     pub mitm: Option<Arc<MitmState>>,
     pub mitm_hooks: MitmHooksByHost,
     pub constraints: NetworkProxyConstraints,
     pub blocked: VecDeque<BlockedRequest>,
     pub blocked_total: u64,
+}
+
+impl ConfigState {
+    /// Explicit deny wins over review and allow, including equivalent numeric hosts.
+    fn configured_host_decision(&self, host: &str) -> HostBlockDecision {
+        let numeric = crate::policy::numeric_host_address(host);
+        if domains_match_host_or_unscoped(&self.deny_set, host)
+            || numeric.is_some_and(|ip| self.deny_set.restricts_ip(ip))
+        {
+            HostBlockDecision::Blocked(HostBlockReason::Denied)
+        } else if !domains_match_host_or_unscoped(&self.review_set, host)
+            && !numeric.is_some_and(|ip| self.review_set.restricts_ip(ip))
+            && domains_match_host_or_unscoped(&self.allow_set, host)
+        {
+            HostBlockDecision::Allowed
+        } else {
+            HostBlockDecision::Blocked(HostBlockReason::NotAllowed)
+        }
+    }
+
+    fn local_aws_signers(&self) -> Vec<Arc<AwsSigV4Signer>> {
+        if !self.config.enabled || !self.config.credential_broker || !self.config.mitm {
+            return Vec::new();
+        }
+        self.mitm_hooks
+            .values()
+            .flatten()
+            .filter_map(|hook| hook.actions.aws_sigv4.clone())
+            .collect()
+    }
 }
 
 pub trait ConfigReloader: Send + Sync {
@@ -268,13 +302,17 @@ pub struct NetworkProxyState {
     state: Arc<RwLock<ConfigState>>,
     /// Belongs to this proxy; config retains omission for launches on other executors.
     pub(crate) local_binding_policy: LocalBindingPolicy,
+    standalone: bool,
     pub(crate) proxy_private_ips_via_upstream: bool,
+    pub(crate) tcp_upstream_proxy: Option<crate::TcpUpstreamProxy>,
     reloader: Arc<dyn ConfigReloader>,
     blocked_request_observer: Arc<RwLock<Option<Arc<dyn BlockedRequestObserver>>>>,
     pub(crate) policy_audit_observer: Option<NetworkPolicyAuditObserver>,
     pub(crate) launch_span_context: Option<SpanContext>,
     pub(crate) process_log_metadata: crate::NetworkProxyProcessLogMetadata,
-    credential_broker: CredentialBroker,
+    /// Shared by this proxy's listeners; rebinding leaves other proxies' cached brokers intact.
+    credential_broker: Arc<std::sync::RwLock<CredentialBroker>>,
+    local_aws_signers: Arc<std::sync::RwLock<Vec<Arc<AwsSigV4Signer>>>>,
     audit_metadata: NetworkProxyAuditMetadata,
     execution_attributions: Arc<Mutex<HashMap<String, ExecutionAttribution>>>,
     environment_id: Option<Arc<str>>,
@@ -307,13 +345,16 @@ impl Clone for NetworkProxyState {
         Self {
             state: self.state.clone(),
             local_binding_policy: self.local_binding_policy,
+            standalone: self.standalone,
             proxy_private_ips_via_upstream: self.proxy_private_ips_via_upstream,
+            tcp_upstream_proxy: self.tcp_upstream_proxy.clone(),
             reloader: self.reloader.clone(),
             blocked_request_observer: self.blocked_request_observer.clone(),
             policy_audit_observer: self.policy_audit_observer.clone(),
             launch_span_context: self.launch_span_context.clone(),
             process_log_metadata: self.process_log_metadata.clone(),
             credential_broker: self.credential_broker.clone(),
+            local_aws_signers: self.local_aws_signers.clone(),
             audit_metadata: self.audit_metadata.clone(),
             execution_attributions: self.execution_attributions.clone(),
             environment_id: self.environment_id.clone(),
@@ -329,11 +370,27 @@ impl NetworkProxyState {
         self.proxy_private_ips_via_upstream = enabled;
     }
 
+    /// Require the trusted HTTP CONNECT endpoint for opaque SOCKS TCP connections.
+    pub fn set_tcp_upstream_proxy(&mut self, proxy: crate::TcpUpstreamProxy) {
+        self.tcp_upstream_proxy = Some(proxy);
+    }
+
+    /// A remote DNS answer cannot be checked at our direct socket boundary.
+    pub(crate) async fn permits_remote_tcp_dns(&self) -> Result<bool> {
+        self.reload_if_needed().await?;
+        let guard = self.state.read().await;
+        Ok(self.local_binding_policy.resolve(&guard.config)
+            && !guard.deny_set.may_restrict_ip()
+            && !guard.review_set.may_restrict_ip())
+    }
+
     /// Builds runtime state for one executor-local proxy launch.
     /// The launching executor supplies its own OS; the wire policy cannot override it.
     pub fn from_remote_launch_config(
         launch: crate::RemoteNetworkProxyLaunchConfig,
         executor_os: crate::Platform,
+        credential_brokers: &crate::RemoteCredentialBrokerCache,
+        environment: &HashMap<String, String>,
     ) -> Result<Self> {
         let crate::RemoteNetworkProxyLaunchConfig {
             proxy,
@@ -346,9 +403,15 @@ impl NetworkProxyState {
             proxy.enabled,
             "executor-local network proxy launch requires an enabled proxy"
         );
-        let config = proxy.into_network_proxy_config();
+        let mut config = proxy.into_network_proxy_config();
+        config.configure_credential_broker_environment(environment);
         let state = build_config_state(config, NetworkProxyConstraints::default(), executor_os)?;
-        Ok(Self {
+        let cached_broker = credential_brokers.broker_if_enabled(
+            environment_id.as_deref(),
+            audit_metadata.conversation_id.as_deref(),
+            &state.config,
+        );
+        let mut proxy_state = Self {
             environment_id: environment_id.map(Into::into),
             execution_id: execution_id.map(Into::into),
             ..Self::with_reloader_and_audit_metadata(
@@ -357,7 +420,19 @@ impl NetworkProxyState {
                 audit_metadata,
                 LocalBindingPolicy::DefaultFalse,
             )
-        })
+        };
+        if let Some(broker) = cached_broker {
+            proxy_state.credential_broker = Arc::new(std::sync::RwLock::new(broker));
+        }
+        Ok(proxy_state)
+    }
+
+    /// A standalone policy may narrow a wildcard ceiling to an explicit local grant.
+    pub fn from_standalone_config(state: ConfigState, reloader: Arc<dyn ConfigReloader>) -> Self {
+        Self {
+            standalone: true,
+            ..Self::with_reloader(state, reloader)
+        }
     }
 
     pub fn with_reloader(state: ConfigState, reloader: Arc<dyn ConfigReloader>) -> Self {
@@ -408,10 +483,13 @@ impl NetworkProxyState {
         let credential_broker = CredentialBroker::new(state.config.credential_broker);
         credential_broker.configure(&local_binding_policy.resolved_config(&state.config));
         Self {
-            credential_broker,
+            credential_broker: Arc::new(std::sync::RwLock::new(credential_broker)),
+            local_aws_signers: Arc::new(std::sync::RwLock::new(state.local_aws_signers())),
             state: Arc::new(RwLock::new(state)),
             local_binding_policy,
+            standalone: false,
             proxy_private_ips_via_upstream: false,
+            tcp_upstream_proxy: None,
             reloader,
             blocked_request_observer: Arc::new(RwLock::new(blocked_request_observer)),
             policy_audit_observer: None,
@@ -507,6 +585,66 @@ impl NetworkProxyState {
         &self.audit_metadata
     }
 
+    fn credential_broker(&self) -> CredentialBroker {
+        self.credential_broker
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) async fn bind_credential_broker_environment(
+        &self,
+        credential_brokers: &crate::RemoteCredentialBrokerCache,
+        environment: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.reload_if_needed().await?;
+        let mut state = self.state.write().await;
+        let mut config = self.local_binding_policy.resolved_config(&state.config);
+        config.configure_credential_broker_environment(environment);
+        // Captures are complete environments: absent hints are removals, not launch fallbacks.
+        config.credential_broker_context = self
+            .credential_broker_environment(environment)
+            .provider_context_keys
+            .into_iter()
+            .filter_map(|key| env_value(environment, &key).map(|value| (key, value.to_string())))
+            .collect::<HashMap<_, _>>()
+            .into();
+        let broker = credential_brokers
+            .broker_if_enabled(
+                self.environment_id(),
+                self.audit_metadata.conversation_id.as_deref(),
+                &config,
+            )
+            .context("credential brokerage is disabled for the startup environment")?;
+        state.config.credential_broker_context = config.credential_broker_context;
+        *self
+            .credential_broker
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = broker;
+        Ok(())
+    }
+
+    fn install_config(&self, current: &mut ConfigState, next: ConfigState) {
+        let mut signers = self
+            .local_aws_signers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *signers = next.local_aws_signers();
+        *current = next;
+    }
+
+    pub(crate) fn mask_local_aws_credentials(
+        &self,
+        env: &mut HashMap<String, String>,
+        ca_path: Option<&Path>,
+    ) {
+        let signers = self
+            .local_aws_signers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mask_local_aws_env(&signers, env, ca_path);
+    }
+
     pub fn virtualize_child_credentials(&self, env: &mut HashMap<String, String>) {
         self.virtualize_child_credentials_for_environment(env, self.environment_id());
     }
@@ -519,10 +657,13 @@ impl NetworkProxyState {
         let parent_env = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect();
-        self.credential_broker
-            .discover_parent_credentials_for_environment(&parent_env, env, environment_id);
-        self.credential_broker
-            .virtualize_child_env_for_environment(env, environment_id);
+        let credential_broker = self.credential_broker();
+        credential_broker.discover_parent_credentials_for_environment(
+            &parent_env,
+            env,
+            environment_id,
+        );
+        credential_broker.virtualize_child_env_for_environment(env, environment_id);
     }
 
     pub(crate) fn restore_child_credentials(
@@ -530,7 +671,7 @@ impl NetworkProxyState {
         env: &mut HashMap<String, String>,
         command: &mut [String],
     ) {
-        self.credential_broker.restore_child_env(env, command);
+        self.credential_broker().restore_child_env(env, command);
     }
 
     pub(crate) fn virtualize_snapshot_credentials(
@@ -538,7 +679,7 @@ impl NetworkProxyState {
         env: &mut HashMap<String, String>,
         environment_id: Option<&str>,
     ) {
-        self.credential_broker
+        self.credential_broker()
             .virtualize_snapshot_env(env, environment_id);
     }
 
@@ -549,7 +690,7 @@ impl NetworkProxyState {
         snapshot_value: &str,
         environment_id: Option<&str>,
     ) -> bool {
-        self.credential_broker
+        self.credential_broker()
             .child_alias_matches(key, value, snapshot_value, environment_id)
     }
 
@@ -558,7 +699,7 @@ impl NetworkProxyState {
         env: &mut HashMap<String, String>,
         command: &mut [String],
     ) {
-        self.credential_broker
+        self.credential_broker()
             .restore_and_disable_child_env(env, command);
     }
 
@@ -567,14 +708,28 @@ impl NetworkProxyState {
         text: &mut String,
         env: &HashMap<String, String>,
     ) -> bool {
-        self.credential_broker.virtualize_text(text, env)
+        let signers = self
+            .local_aws_signers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mask_local_aws_text(&signers, text);
+        self.credential_broker().virtualize_text(text, env)
+    }
+
+    pub(crate) fn handle_unmasked_credentials(
+        &self,
+        env: &mut HashMap<String, String>,
+        mode: crate::CredentialMaskingFailureMode,
+    ) -> anyhow::Result<()> {
+        self.credential_broker()
+            .handle_unmasked_credentials(env, mode)
     }
 
     pub(crate) fn credential_broker_environment(
         &self,
         env: &HashMap<String, String>,
     ) -> crate::CredentialBrokerEnvironment {
-        self.credential_broker.environment(env)
+        self.credential_broker().environment(env)
     }
 
     pub(crate) fn credential_broker_environment_for_text(
@@ -582,7 +737,7 @@ impl NetworkProxyState {
         text: &str,
         env: &HashMap<String, String>,
     ) -> crate::CredentialBrokerEnvironment {
-        self.credential_broker.environment_for_text(text, env)
+        self.credential_broker().environment_for_text(text, env)
     }
 
     pub(crate) fn credential_broker_source_matches_text(
@@ -591,7 +746,7 @@ impl NetworkProxyState {
         source_value: &str,
         text: &str,
     ) -> bool {
-        self.credential_broker
+        self.credential_broker()
             .source_matches_text(source, source_value, text)
     }
 
@@ -602,16 +757,20 @@ impl NetworkProxyState {
         source_env: &HashMap<String, String>,
         is_allowed: impl Fn(&str) -> bool,
     ) -> bool {
-        self.credential_broker
-            .provider_sources_allowed(value, virtualized, source_env, is_allowed)
+        self.credential_broker().provider_sources_allowed(
+            value,
+            virtualized,
+            source_env,
+            is_allowed,
+        )
     }
 
     pub(crate) fn restore_brokered_text(&self, text: &mut String) -> bool {
-        self.credential_broker.restore_text(text)
+        self.credential_broker().restore_text(text)
     }
 
     pub fn inject_request_credentials(&self, host: &str, headers: &mut rama_http::HeaderMap) {
-        self.credential_broker
+        self.credential_broker()
             .inject_request_headers_for_environment(host, headers, self.environment_id());
     }
 
@@ -630,7 +789,7 @@ impl NetworkProxyState {
     }
 
     pub(crate) fn credential_broker_config_revision(&self) -> u64 {
-        self.credential_broker.config_revision()
+        self.credential_broker().config_revision()
     }
 
     pub(crate) async fn current_cfg_with_brokerage_provenance(
@@ -667,12 +826,12 @@ impl NetworkProxyState {
             Ok(mut new_state) => {
                 {
                     let mut guard = self.state.write().await;
-                    self.credential_broker
+                    self.credential_broker()
                         .configure(&self.local_binding_policy.resolved_config(&new_state.config));
                     // Log policy diffs without dumping potentially sensitive config values.
                     log_policy_changes(&guard.config, &new_state.config);
                     new_state.blocked = guard.blocked.clone();
-                    *guard = new_state;
+                    self.install_config(&mut guard, new_state);
                 }
                 let source = self.reloader.source_label();
                 info!("reloaded config from {source}");
@@ -689,12 +848,12 @@ impl NetworkProxyState {
     pub async fn replace_config_state(&self, mut new_state: ConfigState) -> Result<()> {
         self.reload_if_needed().await?;
         let mut guard = self.state.write().await;
-        self.credential_broker
+        self.credential_broker()
             .configure(&self.local_binding_policy.resolved_config(&new_state.config));
         log_policy_changes(&guard.config, &new_state.config);
         new_state.blocked = guard.blocked.clone();
         new_state.blocked_total = guard.blocked_total;
-        *guard = new_state;
+        self.install_config(&mut guard, new_state);
         info!("updated network proxy config state");
         Ok(())
     }
@@ -747,33 +906,51 @@ impl NetworkProxyState {
             Ok(host) => host,
             Err(_) => return Ok(HostBlockDecision::Blocked(HostBlockReason::NotAllowed)),
         };
-        let (deny_set, allow_set, allow_local_binding, allowed_domains) = {
+        let host_str = host.as_str();
+        let local_literal = crate::policy::is_local_literal(host_str);
+        let (configured, allow_local_binding, explicit_local_allow) = {
             let guard = self.state.read().await;
-            let allowed_domains = guard.config.allowed_domains();
+            let explicitly_allows_host =
+                |rules: &[String]| is_explicit_local_allowlisted(rules, &host);
+            // An attached executor can tighten local binding. An explicit local grant
+            // must still be permitted by the controller's fixed allowlist.
+            let standalone_subset = self.standalone
+                && allow_local_binding.is_none()
+                && guard.constraints.allowlist_expansion_enabled.is_none();
+            let explicit_local_allow = local_literal
+                && guard
+                    .config
+                    .allowed_domains()
+                    .as_deref()
+                    .is_some_and(explicitly_allows_host)
+                && (standalone_subset
+                    || guard.constraints.allowlist_expansion_enabled == Some(true)
+                    || guard
+                        .constraints
+                        .allowed_domains
+                        .as_deref()
+                        .is_none_or(explicitly_allows_host));
             (
-                guard.deny_set.clone(),
-                guard.allow_set.clone(),
+                guard.configured_host_decision(host_str),
                 // Keep explicit controller restrictions even if the executor launched with true.
                 allow_local_binding
                     .unwrap_or_else(|| self.local_binding_policy.resolve(&guard.config))
                     && guard.config.allow_local_binding != Some(false),
-                allowed_domains,
+                explicit_local_allow,
             )
         };
-        let allowed_domains = allowed_domains.unwrap_or_default();
-
-        let host_str = host.as_str();
 
         // Decision order matters:
         //  1) explicit deny always wins
         //  2) local/private networking is opt-in (defense-in-depth)
-        //  3) DNS requires an allowlist match or an approval
-        if domains_match_host_or_unscoped(&deny_set, host_str) {
-            return Ok(HostBlockDecision::Blocked(HostBlockReason::Denied));
+        //  3) managed review selectors precede every ordinary allow rule
+        //  4) DNS requires an allowlist match or an approval
+        if configured == HostBlockDecision::Blocked(HostBlockReason::Denied) {
+            return Ok(configured);
         }
 
         let is_authorized = authorization == HostAuthorization::Approved
-            || domains_match_host_or_unscoped(&allow_set, host_str);
+            || configured == HostBlockDecision::Allowed;
         if !allow_local_binding {
             // If the intent is "prevent access to local/internal networks", we must not rely solely
             // on string checks like `localhost` / `127.0.0.1`. Attackers can use DNS rebinding or
@@ -783,19 +960,8 @@ impl NetworkProxyState {
             // request. Explicit local/loopback literals are allowed only when explicitly
             // allowlisted; hostnames that resolve to local/private IPs are blocked even if
             // allowlisted.
-            let local_literal = {
-                let host_no_scope = unscoped_ip_literal(host_str).unwrap_or(host_str);
-                if is_loopback_host(&host) {
-                    true
-                } else if let Ok(ip) = host_no_scope.parse::<IpAddr>() {
-                    is_non_public_ip(ip)
-                } else {
-                    false
-                }
-            };
-
             if local_literal {
-                if !is_explicit_local_allowlisted(&allowed_domains, &host) {
+                if !explicit_local_allow {
                     return Ok(HostBlockDecision::Blocked(HostBlockReason::NotAllowedLocal));
                 }
             } else if is_authorized
@@ -934,6 +1100,32 @@ impl NetworkProxyState {
         Ok(guard.config.allow_upstream_proxy)
     }
 
+    /// The logical host has already passed policy. Fail closed if the actual
+    /// socket needs an IP-specific denial or review the hostname did not receive.
+    pub(crate) async fn resolved_target_blocked(
+        &self,
+        host: &str,
+        ip: IpAddr,
+        authorization: HostAuthorization,
+    ) -> Result<bool> {
+        self.reload_if_needed().await?;
+        let guard = self.state.read().await;
+        if guard.deny_set.restricts_ip(ip) {
+            return Ok(true);
+        }
+        if !guard.review_set.restricts_ip(ip) {
+            return Ok(false);
+        }
+        if authorization != HostAuthorization::Approved {
+            return Ok(true);
+        }
+        let host = Host::parse(host)?;
+        let host = host.as_str();
+        Ok(!domains_match_host_or_unscoped(&guard.review_set, host)
+            && crate::policy::numeric_host_address(host)
+                .is_none_or(|target| target.to_canonical() != ip.to_canonical()))
+    }
+
     pub async fn allow_local_binding(&self) -> Result<bool> {
         self.reload_if_needed().await?;
         let guard = self.state.read().await;
@@ -982,12 +1174,24 @@ impl NetworkProxyState {
         &self,
         host: &str,
         req: &rama_http::Request,
+        origin: &crate::mitm_hook::MitmHookOrigin,
         credential_destinations: &[String],
     ) -> Result<HookEvaluation> {
         self.reload_if_needed().await?;
         let hooked_hosts = {
             let guard = self.state.read().await;
-            match evaluate_mitm_hooks(&guard.mitm_hooks, host, req) {
+            match evaluate_mitm_hooks(&guard.mitm_hooks, host, req, origin, self.environment_id()) {
+                HookEvaluation::Matched { actions }
+                    if actions.jwt.is_some()
+                        && (!guard.config.enabled
+                            || !guard.config.credential_broker
+                            || !guard.config.mitm
+                            || guard.configured_host_decision(host)
+                                != HostBlockDecision::Allowed
+                            || !guard.config.mode.allows_method(req.method().as_str())) =>
+                {
+                    return Ok(HookEvaluation::HookedHostNoMatch);
+                }
                 HookEvaluation::NoHooksForHost if !guard.mitm_hooks.is_empty() => {
                     guard.mitm_hooks.keys().cloned().collect::<Vec<_>>()
                 }
@@ -995,8 +1199,9 @@ impl NetworkProxyState {
             }
         };
 
+        let credential_broker = self.credential_broker();
         if credential_destinations.iter().any(|destination| {
-            self.credential_broker.request_matches_hooked_host_alias(
+            credential_broker.request_matches_hooked_host_alias(
                 destination,
                 req.headers(),
                 &hooked_hosts,
@@ -1007,6 +1212,35 @@ impl NetworkProxyState {
         } else {
             Ok(HookEvaluation::NoHooksForHost)
         }
+    }
+
+    /// Binds a trusted provider grant to the current compiled rule on this proxy.
+    /// Retain the grant handle while attached and revoke it on unlink. A policy
+    /// replacement requires a fresh binding. Only the attributed environment can
+    /// present the alias through an intercepted request.
+    pub async fn bind_jwt_bearer_grant(
+        &self,
+        environment_id: &str,
+        host: &str,
+        exact_path: &str,
+        grant: &Arc<crate::jwt_grant::JwtBearerGrant>,
+    ) -> Result<()> {
+        self.reload_if_needed().await?;
+        let mut guard = self.state.write().await;
+        if !guard.config.enabled
+            || !guard.config.credential_broker
+            || !guard.config.mitm
+            || self.environment_id().is_some_and(|id| id != environment_id)
+        {
+            anyhow::bail!("JWT binding requires an active managed proxy for the environment");
+        }
+        crate::mitm_hook::bind_jwt(
+            &mut guard.mitm_hooks,
+            environment_id,
+            host,
+            exact_path,
+            grant,
+        )
     }
 
     pub(crate) async fn host_mitm_requirement(
@@ -1020,7 +1254,7 @@ impl NetworkProxyState {
             let guard = self.state.read().await;
             guard.mitm_hooks.contains_key(&normalized_host)
         };
-        let protocols = self.credential_broker.host_protocols_for_environment(
+        let protocols = self.credential_broker().host_protocols_for_environment(
             &normalized_host,
             port,
             self.environment_id(),
@@ -1101,7 +1335,7 @@ impl NetworkProxyState {
             }
 
             log_policy_changes(&guard.config, &candidate);
-            *guard = new_state;
+            self.install_config(&mut guard, new_state);
             info!("updated network {list_name} with {normalized_host}");
             return Ok(());
         }
@@ -1113,12 +1347,12 @@ impl NetworkProxyState {
             Some(mut new_state) => {
                 {
                     let mut guard = self.state.write().await;
-                    self.credential_broker
+                    self.credential_broker()
                         .configure(&self.local_binding_policy.resolved_config(&new_state.config));
                     log_policy_changes(&guard.config, &new_state.config);
                     new_state.blocked = guard.blocked.clone();
                     new_state.blocked_total = guard.blocked_total;
-                    *guard = new_state;
+                    self.install_config(&mut guard, new_state);
                 }
                 let source = self.reloader.source_label();
                 info!("reloaded config from {source}");
@@ -1310,6 +1544,7 @@ pub(crate) fn network_proxy_state_for_policy(
         constraints: NetworkProxyConstraints::default(),
         deny_set: crate::policy::compile_denylist(&config.denied_domains().unwrap_or_default())
             .unwrap(),
+        review_set: crate::policy::compile_allowlist(&config.review_domains).unwrap(),
         mitm: None,
         mitm_hooks: crate::mitm_hook::compile_mitm_hooks(&config).unwrap(),
         config,
@@ -1741,7 +1976,13 @@ mod tests {
 
         assert_eq!(
             state
-                .host_blocked("api.openai.com", /*port*/ 80)
+                .host_blocked_with_lookup(
+                    "api.openai.com",
+                    /*port*/ 80,
+                    /*allow_local_binding*/ None,
+                    HostAuthorization::RequireAllowlist,
+                    |_host, port| async move { Ok(vec![SocketAddr::from(([8, 8, 8, 8], port))]) },
+                )
                 .await
                 .unwrap(),
             HostBlockDecision::Allowed
@@ -1758,14 +1999,26 @@ mod tests {
 
         assert_eq!(
             state
-                .host_blocked("example.com", /*port*/ 80)
+                .host_blocked_with_lookup(
+                    "example.com",
+                    /*port*/ 80,
+                    /*allow_local_binding*/ None,
+                    HostAuthorization::RequireAllowlist,
+                    |_host, port| async move { Ok(vec![SocketAddr::from(([8, 8, 8, 8], port))]) },
+                )
                 .await
                 .unwrap(),
             HostBlockDecision::Allowed
         );
         assert_eq!(
             state
-                .host_blocked("api.openai.com", /*port*/ 443)
+                .host_blocked_with_lookup(
+                    "api.openai.com",
+                    /*port*/ 443,
+                    /*allow_local_binding*/ None,
+                    HostAuthorization::RequireAllowlist,
+                    |_host, port| async move { Ok(vec![SocketAddr::from(([8, 8, 8, 8], port))]) },
+                )
                 .await
                 .unwrap(),
             HostBlockDecision::Allowed
@@ -1800,6 +2053,51 @@ mod tests {
         assert_eq!(
             state.host_blocked("localhost", /*port*/ 80).await.unwrap(),
             HostBlockDecision::Allowed
+        );
+
+        // An attached executor can disable local binding after narrowing a managed wildcard.
+        let config = NetworkProxyConfig {
+            enabled: true,
+            allow_local_binding: Some(true),
+            ..network_settings(&["localhost"], &[])
+        };
+        let constraints = NetworkProxyConstraints {
+            allowed_domains: Some(strings(&["**.localhost"])),
+            ..Default::default()
+        };
+        let standalone = crate::StaticNetworkProxyConfig {
+            network: NetworkProxyConfig {
+                allow_local_binding: Some(false),
+                ..config.clone()
+            },
+            constraints: constraints.clone(),
+        };
+        let standalone = NetworkProxyState::from_standalone_config(
+            standalone.build_state(crate::Platform::native()).unwrap(),
+            Arc::new(NoopReloader),
+        );
+        assert_eq!(
+            standalone
+                .host_blocked("localhost", /*port*/ 80)
+                .await
+                .unwrap(),
+            HostBlockDecision::Allowed
+        );
+        let state = NetworkProxyState::with_reloader(
+            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
+            Arc::new(NoopReloader),
+        );
+        assert_eq!(
+            state
+                .host_blocked_with_local_binding(
+                    "localhost",
+                    /*port*/ 80,
+                    /*allow_local_binding*/ Some(false),
+                    HostAuthorization::RequireAllowlist,
+                )
+                .await
+                .unwrap(),
+            HostBlockDecision::Blocked(HostBlockReason::NotAllowedLocal),
         );
     }
 
@@ -1863,13 +2161,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_blocked_denies_scoped_ipv6_literal_before_local_binding() {
+    async fn host_blocked_denies_equivalent_ip_literals_before_local_binding() {
         let state = network_proxy_state_for_policy(NetworkProxyConfig {
             allow_local_binding: Some(true),
-            ..network_settings(&["*"], &["fd00::1"])
+            ..network_settings(&["*"], &["fd00::1", "127.0.0.1"])
         });
 
-        for host in ["fd00::1%eth0", "[fd00::1%eth0]", "[fd00::1%25eth0]"] {
+        for host in [
+            "fd00::1%eth0",
+            "[fd00::1%eth0]",
+            "[fd00::1%25eth0]",
+            "::ffff:127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0177.0.0.1",
+            "0x7f000001",
+        ] {
             assert_eq!(
                 state.host_blocked(host, /*port*/ 80).await.unwrap(),
                 HostBlockDecision::Blocked(HostBlockReason::Denied),

@@ -34,6 +34,7 @@ pub(super) struct InputQueueState {
     /// A user turn has been submitted to core, but `TurnStarted` has not arrived yet.
     pub(super) user_turn_pending_start: bool,
     pub(super) pending_user_message_client_id: Option<String>,
+    pub(super) pending_user_message_history_record: Option<UserMessageHistoryRecord>,
     /// User messages that tried to steer a non-regular turn and must be retried first.
     pub(super) rejected_steers_queue: VecDeque<UserMessage>,
     /// The origin of each rejected steer, kept in lockstep with its message.
@@ -49,16 +50,29 @@ pub(super) struct InputQueueState {
     /// fresh user turn instead of restoring them into the composer.
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) suppress_queue_autosend: bool,
+    /// Independent of settings suppression, which a drained event can set.
+    pub(super) resume_handoff: std::sync::Weak<()>,
     pub(super) transcript_copy: std::sync::Weak<crate::copy_input_guard::CopyInputGuard>,
     /// Hold submissions while a usage failure or backend-directed model fallback is resolved.
     pub(super) rate_limit_recovery_pending: bool,
     /// Pause for user recovery (for example an image or permission failure), independent of delivery.
     pub(super) recovered_queue: bool,
+    pub(super) recovered_answers: bool,
 }
 
 impl InputQueueState {
+    pub(super) fn take_pending_steer(&mut self, client_id: &str) -> Option<PendingSteer> {
+        let index = self
+            .pending_steers
+            .iter()
+            .position(|pending| pending.client_id == client_id)?;
+        self.pending_steers.remove(index)
+    }
+
     pub(super) fn submissions_paused(&self) -> bool {
-        self.suppress_queue_autosend || self.transcript_copy.strong_count() > 0
+        self.suppress_queue_autosend
+            || self.transcript_copy.strong_count() > 0
+            || self.resume_handoff.strong_count() > 0
     }
 
     pub(super) fn has_unconfirmed_messages(&self) -> bool {
@@ -74,10 +88,12 @@ impl InputQueueState {
     pub(super) fn clear(&mut self) {
         self.startup_submission = None;
         self.recovered_queue = false;
+        self.recovered_answers = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();
         self.user_turn_pending_start = false;
         self.pending_user_message_client_id = None;
+        self.pending_user_message_history_record = None;
         self.rejected_steers_queue.clear();
         self.rejected_steer_sources.clear();
         self.rejected_steer_history_records.clear();
@@ -139,6 +155,8 @@ mod tests {
             .push_back(UserMessage::from("rejected"));
         state.pending_steers.push_back(PendingSteer {
             client_id: "test-submission".to_string(),
+            admitted_turn_id: None,
+            optimistically_rendered: false,
             user_message: UserMessage::from("pending"),
             history_record: UserMessageHistoryRecord::UserMessageText,
             source: UserMessageSource::Prompt,

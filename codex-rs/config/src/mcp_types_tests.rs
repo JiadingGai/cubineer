@@ -274,6 +274,7 @@ fn deserialize_streamable_http_server_config() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         }
     );
     assert!(cfg.enabled);
@@ -297,6 +298,7 @@ fn deserialize_streamable_http_server_config_with_env_var() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         }
     );
     assert!(cfg.enabled);
@@ -310,9 +312,18 @@ fn deserialize_streamable_http_server_config_with_headers() {
             http_headers = { "X-Foo" = "bar" }
             env_http_headers = { "X-Token" = "TOKEN_ENV" }
             http_headers_helper = "auth-cli headers"
+            http_headers_helper_env_vars = ["HTTPS_PROXY"]
         "#,
     )
     .expect("should deserialize http config with headers");
+
+    let transport = serde_json::to_value(&cfg.transport).unwrap();
+    assert_eq!(
+        serde_json::from_value::<McpServerTransportConfig>(transport).unwrap(),
+        cfg.transport
+    );
+    let serialized = toml::to_string(&cfg).expect("serialize HTTP config");
+    assert_eq!(toml::from_str::<McpServerConfig>(&serialized).unwrap(), cfg);
 
     assert_eq!(
         cfg.transport,
@@ -324,7 +335,8 @@ fn deserialize_streamable_http_server_config_with_headers() {
                 "X-Token".to_string(),
                 "TOKEN_ENV".to_string()
             )])),
-            http_headers_helper: Some("auth-cli headers".to_string()),
+            http_headers_helper: Some(McpHttpHeadersHelper::new("auth-cli headers")),
+            http_headers_helper_env_vars: Some(vec!["HTTPS_PROXY".into()]),
         }
     );
 }
@@ -539,7 +551,7 @@ fn serialize_round_trips_server_config_with_omitted_tool_exposure_surfaces() {
         let config = format!("command = \"echo\"\nomit_tools_from = [{serialized_surfaces}]\n");
         let cfg: McpServerConfig =
             toml::from_str(&config).expect("should deserialize omitted MCP exposure surfaces");
-        assert_eq!(cfg.omit_tools_from, Some(omitted_surfaces.clone()));
+        assert_eq!(cfg.omit_tools_from, Some(omitted_surfaces));
 
         let serialized = toml::to_string(&cfg).expect("should serialize MCP config");
         assert!(serialized.contains(&format!("omit_tools_from = [{serialized_surfaces}]")));
