@@ -64,6 +64,29 @@ fn greedy_convergence_uses_batch_best_not_global_best() {
 }
 
 #[test]
+fn greedy_prefers_finite_numerical_failures() {
+    let mut tree = SearchState::new(Strategy::Greedy, SearchConfig::default()).unwrap();
+    let incorrect = |error_context| Outcome {
+        error_context: Some(error_context),
+        ..failure()
+    };
+    let candidates = tree
+        .record_batch(
+            None,
+            vec![
+                incorrect(serde_json::json!({
+                    "error_type": "correctness_error", "nonfinite": true,
+                })),
+                incorrect(serde_json::json!({
+                    "error_type": "correctness_error", "max_diff": 1e100,
+                })),
+            ],
+        )
+        .unwrap();
+    assert_eq!(tree.select(), Some(candidates[1]));
+}
+
+#[test]
 fn invalid_batch_is_atomic() {
     let mut tree = SearchState::new(Strategy::Mcts, SearchConfig::default()).unwrap();
     let before = tree.clone();

@@ -378,14 +378,14 @@
     {
       "csv": "Kernel Name,value\n,%\nkernel,\n",
       "names": [],
-      "invalid": true
+      "result": {"kernel": {}}, "order": ["kernel"]
     },
     {
       "csv": "Kernel Name,value\n,%\nkernel,\n",
       "names": [
         "kernel"
       ],
-      "invalid": true
+      "result": {"kernel": {}}, "order": ["kernel"]
     },
     {
       "csv": "Kernel Name,value\n,%\nkernel,\n",
@@ -394,7 +394,7 @@
         "kernel",
         "absent"
       ],
-      "invalid": true
+      "result": {"kernel": {}}, "order": ["kernel"]
     },
     {
       "csv": "Kernel Name,value\n,%\nkernel,inf\n",

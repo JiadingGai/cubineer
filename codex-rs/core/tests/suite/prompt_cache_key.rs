@@ -10,6 +10,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once_match;
+use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::test_codex::test_codex;
@@ -35,6 +36,38 @@ fn request_has_input_type(request: &wiremock::Request, input_type: &str) -> bool
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some(input_type))
         })
+}
+
+/// Share of the previous request that a prefix cache keyed by `prompt_cache_key` can
+/// serve to the next request (1.0 is optimal).
+fn prefix_cache_reuse(previous: &Value, current: &Value) -> f64 {
+    let key = &current["prompt_cache_key"];
+    if key.is_null() || key != &previous["prompt_cache_key"] {
+        return 0.0;
+    }
+    let text = |body: &Value| {
+        format!("{}{}{}", body["instructions"], body["tools"], body["input"])
+    };
+    let (before, after) = (text(previous), text(current));
+    let shared = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    shared as f64 / before.len() as f64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_prompt_always_gets_near_optimal_prefix_cache_reuse() -> Result<()> {
+    let server = start_mock_server().await;
+    let reply = |id: &str| sse(vec![ev_response_created(id), ev_completed(id)]);
+    let mock = mount_sse_sequence(&server, vec![reply("r1"), reply("r2")]).await;
+    let test = test_codex().build(&server).await?;
+    for _ in 0..2 {
+        test.submit_text_turn(ROOT_PROMPT).await?;
+    }
+    let bodies: Vec<Value> = mock.requests().iter().map(|r| r.body_json()).collect();
+    let always_on = bodies.iter().all(|body| body["prompt_cache_key"].is_string());
+    assert!(always_on, "every request must carry a prompt_cache_key");
+    let reuse = prefix_cache_reuse(&bodies[0], &bodies[1]);
+    assert!(reuse >= 0.9, "prefix cache reuse: {reuse}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

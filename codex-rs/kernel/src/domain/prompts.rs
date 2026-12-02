@@ -54,7 +54,13 @@ fn candidate(
         [9, _] => asset("hopper")?,
         _ => "",
     };
-    Ok(sections.join("\n\n")
+    let mut text = sections.join("\n\n");
+    if let [major @ 0..=8, minor] = capability {
+        text = text
+            .replace("90a", &format!("{major}{minor}"))
+            .replace("'9.0a'  # H100 only", &format!("'{major}.{minor}'"));
+    }
+    Ok(text
         .replace("{{CUTLASS_ROOT}}", cutlass.filter(|s| !s.is_empty()).unwrap_or("/path/to/cutlass"))
         .replace("{{GPU_SPECIFIC_CUTLASS_INFO}}", gpu)
         .replace(asset("base/output_format.txt")?, "Return exactly one JSON CodeCompletion object with code, approach, and confidence. No completions wrapper or markdown fences."))
@@ -98,6 +104,7 @@ pub(crate) fn populate(problem: &mut Value, payload: &Value, metadata: &Value) -
         match metadata["name"].as_str().unwrap_or_default() {
             "NVIDIA B200" => ("NVIDIA B200", 4500.0 / 8.0),
             "NVIDIA H100 80GB HBM3" => ("NVIDIA H100 80GB HBM3", 1979.0 / 3.35),
+            "NVIDIA L4" => ("NVIDIA L4", 242.0 / 0.3),
             _ => ("NVIDIA H200", 1979.0 / 4.8),
         }
     };

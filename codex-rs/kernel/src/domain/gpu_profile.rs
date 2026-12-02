@@ -32,6 +32,8 @@ impl Profiler<'_> {
 
     fn privileged(&self, command: Vec<String>) -> Vec<String> {
         if self.runtime["uid"] != 0
+            && std::fs::read_to_string("/proc/driver/nvidia/params")
+                .map_or(true, |p| !p.contains("RmProfilingAdminOnly: 0"))
             && let Ok(sudo) = which::which("sudo")
         {
             [

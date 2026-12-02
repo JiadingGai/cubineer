@@ -173,11 +173,10 @@ pub(crate) fn ncu_csv(source: &str, names: &[String]) -> Result<Value> {
         };
         let mut metrics = Map::new();
         for (column, header) in headers.iter().enumerate() {
-            if column == kernel_column {
+            if column == kernel_column || is_missing(row.get(column).unwrap_or("")) {
                 continue;
             }
             let value = row.get(column).unwrap_or_default();
-            ensure!(!is_missing(value), "nonfinite NCU metric {header}");
             let cleaned = value.replace([',', '%'], "");
             let cleaned = cleaned.trim();
             let value = if let Ok(number) = cleaned.parse::<i64>() {

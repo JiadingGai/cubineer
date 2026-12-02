@@ -173,14 +173,12 @@ fn candidate_error(observation: &Value) -> Result<Value> {
         .as_str()
         .context("workload comparison result")?;
     let mut error = json!({"error_type": if message.contains("Numerical error") { "correctness_error" } else { "execution_error" }, "error_message": message});
-    if comparison["details"]
-        .as_object()
-        .is_some_and(|details| !details.is_empty())
-    {
-        error["max_diff"] = comparison["details"]
-            .get("max_diff")
-            .cloned()
-            .unwrap_or(json!(0.0));
+    let details = &comparison["details"];
+    if let Some(diff) = details.get("max_diff") {
+        error["max_diff"] = diff.clone();
+    }
+    if details["nonfinite"] == true {
+        error["nonfinite"] = json!(true);
     }
     Ok(error)
 }

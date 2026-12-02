@@ -31,22 +31,25 @@ def main():
     if sys.prefix == sys.base_prefix:
         raise RuntimeError("worker requires a venv Python")
     request = json.loads(args.request.read_text())
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            result = dispatch(request)
-        serialized = json.dumps(
-            {"version": 1, "id": request["id"], "result": result}, allow_nan=False
-        )
-    except Exception as error:
-        serialized = json.dumps(
-            {
-                "version": 1,
-                "id": request.get("id"),
-                "error": {"type": type(error).__name__, "message": str(error)},
-            },
-            allow_nan=False,
-        )
-    print(serialized)
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as protocol_stdout:
+        # Keep fd 1 redirected through shutdown for buffered native output.
+        os.dup2(2, 1)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                result = dispatch(request)
+            serialized = json.dumps(
+                {"version": 1, "id": request["id"], "result": result}, allow_nan=False
+            )
+        except Exception as error:
+            serialized = json.dumps(
+                {
+                    "version": 1,
+                    "id": request.get("id"),
+                    "error": {"type": type(error).__name__, "message": str(error)},
+                },
+                allow_nan=False,
+            )
+        print(serialized, file=protocol_stdout)
 
 
 if __name__ == "__main__":

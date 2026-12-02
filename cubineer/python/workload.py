@@ -1,5 +1,6 @@
 """PyTorch/Triton execution boundary; evaluation policy is supplied by Rust."""
 
+import cmath
 import importlib.util
 import os
 from pathlib import Path
@@ -207,12 +208,17 @@ def compare_outputs(torch, reference, optimized, rtol, atol):
             result["message"] = (
                 f"{prefix}Numerical error: max diff = {maximum:.2e} (ref={ref_value:.6e}, opt={opt_value:.6e}) at index {index} (rtol = {rtol:.2e}, atol = {atol:.2e})"
             )
-            result["details"] = {
-                "max_diff": maximum,
-                "max_idx": int(index),
-                "ref_val": ref_value,
-                "opt_val": opt_value,
-            }
+            details = {"max_idx": int(index)}
+            for key, value in (
+                ("max_diff", maximum),
+                ("ref_val", ref_value),
+                ("opt_val", opt_value),
+            ):
+                if not cmath.isfinite(value):
+                    details["nonfinite"] = True
+                    continue
+                details[key] = str(value) if isinstance(value, complex) else value
+            result["details"] = details
             return result
     return {"correct": True, "message": None, "details": None}
 

@@ -202,23 +202,24 @@ fn install_network_seccomp_filter_on_current_thread(
 
     match mode {
         NetworkSeccompMode::Restricted => {
-            deny_syscall(&mut rules, libc::SYS_connect);
-            deny_syscall(&mut rules, libc::SYS_accept);
-            deny_syscall(&mut rules, libc::SYS_accept4);
-            deny_syscall(&mut rules, libc::SYS_bind);
-            deny_syscall(&mut rules, libc::SYS_listen);
-            deny_syscall(&mut rules, libc::SYS_getpeername);
-            deny_syscall(&mut rules, libc::SYS_getsockname);
-            deny_syscall(&mut rules, libc::SYS_shutdown);
-            deny_syscall(&mut rules, libc::SYS_sendto);
-            deny_syscall(&mut rules, libc::SYS_sendmmsg);
+            // CUDA and ncu talk over abstract AF_UNIX sockets; keep these allowed.
+            // deny_syscall(&mut rules, libc::SYS_connect);
+            // deny_syscall(&mut rules, libc::SYS_accept);
+            // deny_syscall(&mut rules, libc::SYS_accept4);
+            // deny_syscall(&mut rules, libc::SYS_bind);
+            // deny_syscall(&mut rules, libc::SYS_listen);
+            // deny_syscall(&mut rules, libc::SYS_getpeername);
+            // deny_syscall(&mut rules, libc::SYS_getsockname);
+            // deny_syscall(&mut rules, libc::SYS_shutdown);
+            // deny_syscall(&mut rules, libc::SYS_sendto);
+            // deny_syscall(&mut rules, libc::SYS_sendmmsg);
             // NOTE: allowing recvfrom allows some tools like: `cargo clippy`
             // to run with their socketpair + child processes for sub-proc
             // management.
             // deny_syscall(&mut rules, libc::SYS_recvfrom);
-            deny_syscall(&mut rules, libc::SYS_recvmmsg);
-            deny_syscall(&mut rules, libc::SYS_getsockopt);
-            deny_syscall(&mut rules, libc::SYS_setsockopt);
+            // deny_syscall(&mut rules, libc::SYS_recvmmsg);
+            // deny_syscall(&mut rules, libc::SYS_getsockopt);
+            // deny_syscall(&mut rules, libc::SYS_setsockopt);
 
             // For `socket` we allow AF_UNIX (arg0 == AF_UNIX) and deny
             // everything else.

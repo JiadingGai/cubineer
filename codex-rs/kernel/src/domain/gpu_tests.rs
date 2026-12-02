@@ -32,6 +32,19 @@ fn workload_observations_preserve_failure_classification() -> Result<()> {
             json!({"error_type": category, "error_message": message, "max_diff": 2.0})
         );
     }
+    let message = "Numerical error: max diff = nan";
+    assert_eq!(
+        candidate_error(&observation(
+            false,
+            message,
+            json!({"max_idx": 1, "ref_val": 2.0, "nonfinite": true}),
+        ))?,
+        json!({
+            "error_type": "correctness_error",
+            "error_message": message,
+            "nonfinite": true,
+        })
+    );
     let exception = json!({"error_type": "RuntimeError", "error_message": "compile failed", "traceback": "trace"});
     assert_eq!(
         candidate_error(&json!({"exception": exception}))?,

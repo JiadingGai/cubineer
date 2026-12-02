@@ -45,9 +45,13 @@ fn priority(node: &Node) -> (i32, f64, f64) {
         Some("SyntaxError" | "ImportError") => 1,
         _ => 0,
     };
-    let diff = error
-        .get("max_diff")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
+    let diff = if error["nonfinite"] == true {
+        f64::INFINITY
+    } else {
+        error
+            .get("max_diff")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
     (stage, -diff, node.speedup().min(2.0))
 }

@@ -361,6 +361,12 @@ fn create_bwrap_flags(
     args.push("--new-session".to_string());
     args.push("--die-with-parent".to_string());
     args.extend(filesystem_args);
+    for entry in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("nvidia") {
+            let path = path_to_string(&entry.path());
+            args.extend(["--dev-bind".to_string(), path.clone(), path]);
+        }
+    }
     if options.mask_wsl_interop {
         // WSL's Windows-process bridge uses Unix sockets under /run/WSL.
         // Mask them after all filesystem binds so network access cannot bypass

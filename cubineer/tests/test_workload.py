@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import sys
 
@@ -29,6 +30,18 @@ def test_tensor_comparison(ref, opt, correct, message):
     else:
         assert actual["message"] is None
         assert actual["details"] is None
+
+
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_output_has_serializable_diagnostics(nonfinite):
+    ref = torch.tensor([1.0, 2.0])
+    opt = torch.tensor([1.0, nonfinite])
+    result = compare_outputs(torch, ref, opt, 0.01, 0.1)
+    response = json.loads(json.dumps(result, allow_nan=False))
+
+    assert response["correct"] is False
+    assert "Numerical error" in response["message"]
+    assert response["details"] == {"max_idx": 1, "ref_val": 2.0, "nonfinite": True}
 
 
 @pytest.mark.parametrize(
